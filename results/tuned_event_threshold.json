@@ -1,0 +1,9 @@
+{
+  "event_threshold": 0.05,
+  "objective": "F-beta, beta=2 (recall-weighted)",
+  "tuned_on": "validation split",
+  "roc_auc": 0.8124150790168011,
+  "recall": 0.704635761589404,
+  "precision": 0.40120663650075417,
+  "base_rate": 0.17190346083788707
+}

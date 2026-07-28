@@ -411,3 +411,149 @@ def fit_event_classifier(sup, feats):
     test["event_proba"] = proba
     test["event_pred"] = pred
     return clf, (test, stats)
+
+
+# ================================================================ v2 additions
+# Multi-horizon forecasting. The decision layer needs a genuine forecast for
+# each of the next three days, not one forecast plus a rolling-mean stand-in.
+
+HORIZONS = (1, 2, 3)
+
+
+def fit_horizon_models(splits, feats, best_name, horizons=HORIZONS):
+    """
+    Refit the SAME model family and target variant for every horizon.
+
+    Constraint: the forecast family is held constant across h1/h2/h3 so that
+    the three forecasts are mutually consistent and one accuracy story covers
+    all of them. Each horizon is refit on train+valid and scored once on the
+    held-out test period.
+
+    Returns (predictions_df, metrics_df) where predictions_df carries
+    f_h1 / f_h2 / f_h3 aligned to the test index.
+    """
+    train, valid, test = splits
+    base_name = best_name.split("[")[0]
+    vname = best_name.split("[")[1].rstrip("]") if "[" in best_name else "raw"
+    cfg = VARIANTS[vname]
+
+    full = pd.concat([train, valid])
+    preds, metrics = {}, []
+
+    for h in horizons:
+        tgt = f"y_h{h}"
+        tr = full.dropna(subset=[tgt])
+        te = test.dropna(subset=[tgt])
+
+        model = get_models()[base_name]
+        y = tr[tgt].astype(float)
+        w = _weights(y, cfg["weight"])
+        X = tr[feats].astype(float).fillna(-999)
+        try:
+            if w is not None:
+                model.fit(X, _fwd(y, cfg["log"]), sample_weight=w)
+            else:
+                model.fit(X, _fwd(y, cfg["log"]))
+        except TypeError:
+            model.fit(X, _fwd(y, cfg["log"]))
+
+        p = _inv(model.predict(te[feats].astype(float).fillna(-999)), cfg["log"])
+        dust = te["event_h1"].fillna(0).astype(bool).values
+
+        m_ai = evaluate(te[tgt], p, dust)
+        m_pers = evaluate(te[tgt], te["pm10_t0"].values, dust)
+        metrics.append({"horizon": h, "model": f"{base_name}[{vname}]",
+                        **{f"ai_{k}": v for k, v in m_ai.items()},
+                        **{f"pers_{k}": v for k, v in m_pers.items()},
+                        "mae_improvement_pct": 100 * (1 - m_ai["mae"] / m_pers["mae"]),
+                        "dust_mae_improvement_pct":
+                            100 * (1 - m_ai["dust_mae"] / m_pers["dust_mae"])})
+
+        s = pd.Series(p, index=te.index, name=f"f_h{h}")
+        s = pd.concat([s, te["site_id"].rename("site_id")], axis=1)
+        preds[h] = s
+
+    return preds, pd.DataFrame(metrics)
+
+
+def fit_quantiles_multi(splits, feats, horizons=HORIZONS,
+                        quantiles=(0.10, 0.50, 0.90)):
+    """
+    Quantile models for every horizon, with conformal calibration of the
+    P10-P90 interval measured on validation.
+
+    The P90 series feeds the risk-averse policy. P50 test metrics are reported
+    separately so the quantile model's point accuracy can be compared against
+    the Random Forest that actually supplies the point forecast.
+    """
+    try:
+        from lightgbm import LGBMRegressor
+    except ImportError:
+        print("  lightgbm missing - quantiles skipped")
+        return None, None
+
+    train, valid, test = splits
+    preds, stats = {}, []
+
+    for h in horizons:
+        tgt = f"y_h{h}"
+        tr = train.dropna(subset=[tgt])
+        va = valid.dropna(subset=[tgt])
+        te = test.dropna(subset=[tgt]).copy()
+
+        Xtr, ytr = tr[feats].astype(float).fillna(-999), tr[tgt].astype(float)
+        Xva, yva = va[feats].astype(float).fillna(-999), va[tgt].astype(float)
+        Xte = te[feats].astype(float).fillna(-999)
+
+        ms = {}
+        for q in quantiles:
+            m = LGBMRegressor(objective="quantile", alpha=q, n_estimators=500,
+                              learning_rate=0.05, num_leaves=40,
+                              random_state=42, verbose=-1, n_jobs=-1)
+            m.fit(Xtr, ytr)
+            ms[q] = m
+
+        lo_v, hi_v = ms[0.10].predict(Xva), ms[0.90].predict(Xva)
+        raw_cov = float(np.mean((yva >= lo_v) & (yva <= hi_v)))
+
+        # split conformal, calibrated at a conservative nominal level because
+        # calibration (2024-H2) and test (2025) are not exchangeable in time
+        score = np.maximum(lo_v - yva.values, yva.values - hi_v)
+        n = len(score)
+        k = min(int(np.ceil((n + 1) * CONFORMAL_NOMINAL)) - 1, n - 1)
+        pad = max(float(np.sort(score)[max(k, 0)]), 0.0)
+
+        lo = np.maximum(ms[0.10].predict(Xte) - pad, 0.0)   # PM10 cannot be < 0
+        mid = ms[0.50].predict(Xte)
+        hi = ms[0.90].predict(Xte) + pad
+        lo, hi = np.minimum(lo, mid), np.maximum(hi, mid)
+
+        yt = te[tgt].astype(float).values
+
+        def pinball(y, pred, q):
+            d = y - pred
+            return float(np.mean(np.maximum(q * d, (q - 1) * d)))
+
+        # P50 point metrics, reported separately per the stated constraint
+        p50_m = evaluate(yt, mid, te["event_h1"].fillna(0).astype(bool).values)
+
+        stats.append({
+            "horizon": h,
+            "raw_coverage_before_calibration": raw_cov,
+            "conformal_nominal_level": CONFORMAL_NOMINAL,
+            "conformal_pad_ugm3": pad,
+            "coverage_p10_p90": float(np.mean((yt >= lo) & (yt <= hi))),
+            "target_coverage": 0.80,
+            "mean_interval_width": float(np.mean(hi - lo)),
+            "pinball_p10": pinball(yt, lo, 0.10),
+            "pinball_p50": pinball(yt, mid, 0.50),
+            "pinball_p90": pinball(yt, hi, 0.90),
+            "p50_mae": p50_m["mae"], "p50_rmse": p50_m["rmse"],
+            "p50_r2": p50_m["r2"], "p50_dust_mae": p50_m["dust_mae"],
+        })
+
+        preds[h] = pd.DataFrame(
+            {f"p10_h{h}": lo, f"p50_h{h}": mid, f"p90_h{h}": hi,
+             "site_id": te["site_id"].values}, index=te.index)
+
+    return preds, pd.DataFrame(stats)

@@ -1,19 +1,31 @@
 """
-Step 4 - the AI layer: forecast tomorrow's dust, with uncertainty.
+Step 4 - the AI layer: forecast the next three days of dust, with uncertainty.
+[v2 - corrected]
 
 Run from the project root:
     python scripts/04_ml.py
 
-Outputs:
-    data/processed/supervised.parquet
-    data/processed/test_predictions.parquet   <- input to the optimiser
-    results/model_comparison.csv              <- validation, all candidates
-    results/model_test_results.csv            <- held-out test, winner only
-    results/quantile_stats.csv
-    results/event_classifier_stats.csv
-    figures/fig5_model_comparison.png
-    figures/fig6_forecast_with_uncertainty.png
-    figures/fig7_shap_importance.png
+Changes vs v1
+-------------
+* Trains the SAME winning model family at h1, h2 and h3, so the decision layer
+  gets a genuine 3-day forecast instead of one forecast plus a rolling mean.
+* Quantile models are trained per horizon; only P90 feeds the risk-averse
+  policy, and P50 point metrics are reported separately.
+* The tuned classifier threshold is written to disk so the decision stage can
+  read it instead of silently defaulting to 0.5.
+* All v1 result files are preserved. New outputs carry explicit v2 names.
+
+NEW OUTPUTS (nothing from v1 is overwritten):
+    results/model_comparison_v2.csv
+    results/variant_comparison_v2.csv
+    results/horizon_test_results.csv
+    results/quantile_stats_by_horizon.csv
+    results/event_classifier_stats_v2.csv
+    results/tuned_event_threshold.json
+    data/processed/test_predictions_v2.parquet
+    figures/fig5b_model_comparison.png
+    figures/fig6b_forecast_with_uncertainty.png
+    figures/fig7b_shap_importance.png
 """
 
 import sys
@@ -37,28 +49,33 @@ def _attach(left, right, cols):
     Merge columns from `right` into `left` on (date, site_id).
 
     The daily tables are stacked long: every date appears once per site, so the
-    index alone is not unique and pandas .reindex() raises. Merging on the pair
-    is the correct alignment.
+    index alone is not unique and pandas .reindex() raises. We also refuse to
+    silently drop right-hand values when a name collides.
     """
-    r = right[[c for c in cols if c in right.columns] + ["site_id"]].copy()
+    cols = [c for c in cols if c in right.columns]
+    clash = [c for c in cols if c in left.columns]
+    if clash:
+        raise ValueError(f"column collision on {clash} - rename before merging")
+
+    r = right[cols + ["site_id"]].copy()
     r["_date"] = r.index
     l = left.copy()
     l["_date"] = l.index
-    out = l.merge(r, on=["_date", "site_id"], how="left", suffixes=("", "_dup"))
+    out = l.merge(r, on=["_date", "site_id"], how="left")
     out.index = out["_date"]
     out.index.name = "date"
-    return out.drop(columns=[c for c in out.columns
-                             if c == "_date" or c.endswith("_dup")])
+    return out.drop(columns=["_date"])
 
 
 def main():
-    # ---------------- build the supervised table ----------------
+    # ---------------- supervised table ----------------
     daily = pd.read_parquet(C.PROCESSED / "daily_all_sites.parquet")
     print(f"Loaded {len(daily):,} site-days")
 
     sup = F.build_supervised(daily)
     sup.to_parquet(C.PROCESSED / "supervised.parquet")
-    print(f"Supervised table: {len(sup):,} rows x {len(F.feature_columns(sup))} features")
+    feats = F.feature_columns(sup)
+    print(f"Supervised table: {len(sup):,} rows x {len(feats)} features")
 
     print("\n-- leakage check --")
     F.assert_no_leakage(daily, sup)
@@ -68,133 +85,173 @@ def main():
     print(f"  valid {va.index.min().date()} .. {va.index.max().date()}  ({len(va):,})")
     print(f"  test  {te.index.min().date()} .. {te.index.max().date()}  ({len(te):,})")
 
-    # ---------------- model comparison ----------------
-    print("\n-- model comparison (validation period) --")
+    # ---------------- model + variant selection on h1 ----------------
+    print("\n-- model x target-variant comparison (validation, h1) --")
     table, fitted, splits, feats, site_map = T.run_comparison(sup)
-    table.to_csv(C.RESULTS / "model_comparison.csv", index=False)
+    table.to_csv(C.RESULTS / "model_comparison_v2.csv", index=False)
+    table.to_csv(C.RESULTS / "variant_comparison_v2.csv", index=False)
 
     show = ["model", "mae", "rmse", "r2", "dust_mae", "fit_time", "score"]
-    print("\n" + "=" * 76)
-    print("MODEL COMPARISON  (composite score: 40% dust-day MAE, 25% MAE, "
-          "20% RMSE, 15% speed)")
-    print("=" * 76)
+    print("\n" + "=" * 80)
+    print("MODEL COMPARISON (composite: 40% dust-day MAE, 25% MAE, 20% RMSE, 15% speed)")
+    print("=" * 80)
     print(table[show].to_string(index=False, float_format=lambda x: f"{x:9.3f}"))
 
-    table.to_csv(C.RESULTS / "variant_comparison.csv", index=False)
     learned = table[~table["model"].isin(["Persistence", "Climatology"])]
     best = learned.iloc[0]["model"]
-    pers_mae = float(table[table.model == "Persistence"]["mae"].iloc[0])
-    best_mae = float(learned.iloc[0]["mae"])
-    print(f"\nWinner: {best}   "
-          f"(validation MAE {best_mae:.1f} vs persistence {pers_mae:.1f}, "
-          f"{100*(1-best_mae/pers_mae):+.1f}%)")
+    pers = table[table.model == "Persistence"].iloc[0]
+    print(f"\nBest LEARNED model: {best}")
+    print(f"Best OVERALL on the composite score: {table.iloc[0]['model']}")
+    if table.iloc[0]["model"] == "Persistence":
+        print("  -> Persistence wins the validation composite. Report this; do not")
+        print("     describe the learned model as the overall validation winner.")
 
-    # ---------------- held-out test ----------------
-    print("\n-- refitting winner on train+valid, evaluating on held-out test --")
-    model, test_res, test_pred = T.refit_and_test(best, fitted, splits, feats)
-    test_res.to_csv(C.RESULTS / "model_test_results.csv", index=False)
-    print("\n" + "=" * 76)
-    print("HELD-OUT TEST RESULTS  (this is the number for the PDF)")
-    print("=" * 76)
-    print(test_res[["model", "mae", "rmse", "r2", "dust_mae", "n"]]
-          .to_string(index=False, float_format=lambda x: f"{x:9.2f}"))
-    print(f"\nOverall MAE improvement vs persistence : "
-          f"{test_res['mae_improvement_pct'].iloc[1]:+.1f}%")
-    dust_imp = test_res["dust_mae_improvement_pct"].iloc[1]
-    print(f"HIGH-DUST-DAY MAE improvement          : {dust_imp:+.1f}%   <-- headline")
-    if dust_imp <= 0:
-        print("\n  !! The model does NOT beat persistence on high-dust days.")
-        print("     Report this honestly. Day-to-day dust is strongly")
-        print("     autocorrelated, which makes persistence a hard baseline for")
-        print("     point forecasts. State that the AI value in this project sits")
-        print("     in the EVENT CLASSIFIER and the calibrated uncertainty, not")
-        print("     in beating persistence on point MAE.")
+    # ---------------- same family at h1, h2, h3 ----------------
+    print(f"\n-- refitting {best} at h1, h2, h3 on train+valid --")
+    hpreds, hmetrics = T.fit_horizon_models(splits, feats, best)
+    hmetrics.to_csv(C.RESULTS / "horizon_test_results.csv", index=False)
 
-    # ---------------- quantiles ----------------
-    print("\n-- quantile regression (P10 / P50 / P90) --")
-    qmodels, qout = T.fit_quantiles(splits, feats)
-    if qout is not None:
-        qtest, qstats = qout
-        pd.DataFrame([qstats]).to_csv(C.RESULTS / "quantile_stats.csv", index=False)
-        for k, v in qstats.items():
-            print(f"  {k:<22} {v:.4f}")
-        cov = qstats["coverage_p10_p90"]
-        raw = qstats["raw_coverage_before_calibration"]
-        print(f"  -> coverage BEFORE conformal calibration: {100*raw:.1f}%")
-        print(f"  -> coverage AFTER  conformal calibration: {100*cov:.1f}% "
-              f"(target 80%)")
-        print(f"     {'Calibrated.' if 0.74 <= cov <= 0.88 else 'Still off - report honestly.'}")
-        # The index is duplicated (12 sites share the same dates), so we must
-        # align on (date, site_id) rather than reindex on date alone.
-        test_pred = _attach(test_pred, qtest, ["p10", "p50", "p90"])
+    print("\n" + "=" * 80)
+    print("HELD-OUT TEST BY HORIZON  (AI vs persistence)")
+    print("=" * 80)
+    print(hmetrics[["horizon", "ai_mae", "pers_mae", "mae_improvement_pct",
+                    "ai_dust_mae", "pers_dust_mae", "dust_mae_improvement_pct"]]
+          .to_string(index=False, float_format=lambda x: f"{x:10.2f}"))
+
+    if (hmetrics["dust_mae_improvement_pct"] <= 0).any():
+        print("\n  !! The model does NOT beat persistence on high-dust days at")
+        print("     one or more horizons. Report this. Day-to-day dust is highly")
+        print("     autocorrelated, which makes persistence a hard point-forecast")
+        print("     baseline. The AI value in this system sits in the event")
+        print("     classifier and calibrated uncertainty, not in point MAE.")
+
+    # ---------------- quantiles per horizon ----------------
+    print("\n-- quantile models per horizon (P90 feeds the risk-averse policy) --")
+    qpreds, qstats = T.fit_quantiles_multi(splits, feats)
+    if qstats is not None:
+        qstats.to_csv(C.RESULTS / "quantile_stats_by_horizon.csv", index=False)
+        print(qstats[["horizon", "raw_coverage_before_calibration",
+                      "coverage_p10_p90", "conformal_pad_ugm3",
+                      "p50_mae", "p50_dust_mae"]]
+              .to_string(index=False, float_format=lambda x: f"{x:10.3f}"))
+        print("\n  P50 metrics above are the QUANTILE model's point accuracy,")
+        print("  reported separately because the operational point forecast is")
+        print(f"  {best}, not the quantile median.")
 
     # ---------------- dust-event classifier ----------------
-    print("\n-- dust-event classifier (will tomorrow be a high-dust day?) --")
+    print("\n-- dust-event classifier --")
     clf, cout = T.fit_event_classifier(sup, feats)
+    thr = T.FALLBACK = None
     if cout is not None:
         ctest, cstats = cout
-        pd.DataFrame([cstats]).to_csv(C.RESULTS / "event_classifier_stats.csv", index=False)
+        pd.DataFrame([cstats]).to_csv(
+            C.RESULTS / "event_classifier_stats_v2.csv", index=False)
         for k, v in cstats.items():
-            print(f"  {k:<22} {v:.4f}")
-        test_pred = _attach(test_pred, ctest, ["event_proba", "event_pred"])
+            print(f"  {k:<24} {v:.4f}")
+        thr = float(cstats["threshold"])
+        with open(C.RESULTS / "tuned_event_threshold.json", "w") as f:
+            json.dump({"event_threshold": thr,
+                       "objective": "F-beta, beta=2 (recall-weighted)",
+                       "tuned_on": "validation split",
+                       "roc_auc": cstats["roc_auc"],
+                       "recall": cstats["recall"],
+                       "precision": cstats["precision"],
+                       "base_rate": cstats["base_rate"]}, f, indent=2)
+        print(f"\n  -> tuned threshold {thr} written to "
+              f"results/tuned_event_threshold.json")
 
-    # save predictions for the optimiser
-    keep = ["site_id", "site_name", "region", "pred", "y_h1", "pm10_t0",
-            "pm2_5_t0", "dust_t0", "poa_kwh_m2_t0", "sr_hsu_t0", "rain_t0",
-            "pm10_rmean7", "event_h1"]
-    keep += [c for c in ["p10", "p50", "p90", "event_proba"] if c in test_pred]
+    # ---------------- assemble the decision-layer handoff ----------------
+    base = te.dropna(subset=["y_h1"]).copy()
     inv = {v: k for k, v in site_map.items()}
-    test_pred = test_pred.copy()
-    test_pred["site_id"] = test_pred["site_id"].map(inv)
-    test_pred[[c for c in keep if c in test_pred]].to_parquet(
-        C.PROCESSED / "test_predictions.parquet")
-    print(f"\nSaved test predictions ({len(test_pred):,} rows) for the optimiser")
+    if base["site_id"].dtype != object:
+        base["site_id"] = base["site_id"].map(inv)
+
+    keep = ["site_id", "site_name", "region",
+            "pm10_t0", "pm2_5_t0", "dust_t0", "poa_kwh_m2_t0",
+            "sr_hsu_t0", "rain_t0", "pm10_rmean7",
+            "y_h1", "y_h2", "y_h3", "event_h1"]
+    out = base[[c for c in keep if c in base.columns]].copy()
+
+    for h, dfp in hpreds.items():
+        d = dfp.copy()
+        if d["site_id"].dtype != object:
+            d["site_id"] = d["site_id"].map(inv)
+        out = _attach(out, d, [f"f_h{h}"])
+
+    if qpreds:
+        for h, dfp in qpreds.items():
+            d = dfp.copy()
+            if d["site_id"].dtype != object:
+                d["site_id"] = d["site_id"].map(inv)
+            out = _attach(out, d, [f"p10_h{h}", f"p50_h{h}", f"p90_h{h}"])
+
+    if cout is not None:
+        d = ctest.copy()
+        if d["site_id"].dtype != object:
+            d["site_id"] = d["site_id"].map(inv)
+        out = _attach(out, d, ["event_proba", "event_pred"])
+
+    out.to_parquet(C.PROCESSED / "test_predictions_v2.parquet")
+    have = [c for c in ["f_h1", "f_h2", "f_h3", "p90_h1", "p90_h2", "p90_h3",
+                        "event_proba"] if c in out.columns]
+    print(f"\nSaved test_predictions_v2.parquet: {len(out):,} rows")
+    print(f"  decision-layer columns present: {have}")
+    miss = out[have].isna().mean().round(3)
+    print(f"  missing fraction per column:\n{miss.to_string()}")
 
     # ---------------- figures ----------------
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    t = table.sort_values("mae")
-    colors = ["#95a5a6" if m in ("Persistence", "Climatology") else "#2980b9"
-              for m in t["model"]]
-    ax.barh(t["model"], t["mae"], color=colors, label="overall MAE")
-    ax.barh(t["model"], t["dust_mae"], color="#e67e22", height=0.4,
-            label="high-dust-day MAE")
-    ax.set_xlabel("MAE of next-day PM10 (ug/m3)")
-    ax.set_title("Model comparison on the validation period")
-    ax.legend(fontsize=8); ax.grid(axis="x", alpha=.3)
-    fig.tight_layout(); fig.savefig(C.FIGURES / "fig5_model_comparison.png", dpi=150)
+    fig, ax = plt.subplots(figsize=(8, 4))
+    keep3 = ["Persistence", "Climatology", best]
+    t3 = table[table["model"].isin(keep3)].sort_values("mae")
+    x = np.arange(len(t3))
+    ax.bar(x - .2, t3["mae"], .4, label="overall MAE", color="#2980b9")
+    ax.bar(x + .2, t3["dust_mae"], .4, label="high-dust-day MAE", color="#e67e22")
+    ax.set_xticks(x); ax.set_xticklabels(t3["model"], fontsize=8)
+    ax.set_ylabel("MAE of next-day PM10 (ug/m3)")
+    ax.set_title("Validation: persistence vs climatology vs best learned model")
+    ax.legend(fontsize=8); ax.grid(axis="y", alpha=.3)
+    fig.tight_layout(); fig.savefig(C.FIGURES / "fig5b_model_comparison.png", dpi=150)
 
-    if "p10" in test_pred:
-        sid = test_pred["site_id"].iloc[0]
-        d = test_pred[test_pred["site_id"] == sid].sort_index().head(120)
+    if "p10_h1" in out.columns:
+        sid = out["site_id"].iloc[0]
+        d = out[out["site_id"] == sid].sort_index().head(120)
         fig, ax = plt.subplots(figsize=(11, 4))
-        ax.fill_between(d.index, d["p10"], d["p90"], alpha=.25, color="#2980b9",
-                        label="P10-P90 forecast interval")
-        ax.plot(d.index, d["p50"], color="#2980b9", lw=1.2, label="P50 forecast")
+        ax.fill_between(d.index, d["p10_h1"].clip(lower=0), d["p90_h1"],
+                        alpha=.25, color="#2980b9",
+                        label="calibrated prediction interval (P10-P90)")
+        ax.plot(d.index, d["f_h1"], color="#2980b9", lw=1.2,
+                label=f"{best.split('[')[0]} point forecast")
         ax.plot(d.index, d["y_h1"], color="k", lw=1.0, ls="--", label="actual")
+        ax.set_ylim(bottom=0)
         ax.set_ylabel("next-day PM10 (ug/m3)")
-        ax.set_title(f"Forecast with uncertainty - {d['site_name'].iloc[0]} (test period)")
+        ax.set_title(f"h1 forecast with calibrated uncertainty - "
+                     f"{d['site_name'].iloc[0]} (test period)")
         ax.legend(fontsize=8); ax.grid(alpha=.3)
         fig.tight_layout()
-        fig.savefig(C.FIGURES / "fig6_forecast_with_uncertainty.png", dpi=150)
+        fig.savefig(C.FIGURES / "fig6b_forecast_with_uncertainty.png", dpi=150)
 
-    # SHAP is optional - never let it break the run
     try:
         import shap
+        base_name = best.split("[")[0]
+        vname = best.split("[")[1].rstrip("]") if "[" in best else "raw"
+        cfg = T.VARIANTS[vname]
+        full = pd.concat([splits[0], splits[1]]).dropna(subset=["y_h1"])
+        m = T.get_models()[base_name]
+        m.fit(full[feats].astype(float).fillna(-999),
+              T._fwd(full["y_h1"].astype(float), cfg["log"]))
         Xs = splits[2][feats].astype(float).fillna(-999).sample(
             min(800, len(splits[2])), random_state=0)
-        expl = shap.TreeExplainer(model)
-        sv = expl.shap_values(Xs)
+        sv = shap.TreeExplainer(m).shap_values(Xs)
         plt.figure(figsize=(8, 6))
         shap.summary_plot(sv, Xs, plot_type="bar", max_display=15, show=False)
         plt.tight_layout()
-        plt.savefig(C.FIGURES / "fig7_shap_importance.png", dpi=150)
+        plt.savefig(C.FIGURES / "fig7b_shap_importance.png", dpi=150)
         plt.close()
-        imp = pd.DataFrame({"feature": Xs.columns,
-                            "mean_abs_shap": np.abs(sv).mean(0)}
-                           ).sort_values("mean_abs_shap", ascending=False)
-        imp.to_csv(C.RESULTS / "shap_importance.csv", index=False)
-        print("\n-- top 10 features by SHAP --")
-        print(imp.head(10).to_string(index=False, float_format=lambda x: f"{x:8.2f}"))
+        pd.DataFrame({"feature": Xs.columns,
+                      "mean_abs_shap": np.abs(sv).mean(0)}
+                     ).sort_values("mean_abs_shap", ascending=False).to_csv(
+            C.RESULTS / "shap_importance_v2.csv", index=False)
+        print("\nSaved fig7b_shap_importance.png")
     except Exception as e:
         print(f"\n(SHAP skipped: {e})")
 
