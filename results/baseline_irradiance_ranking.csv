@@ -1,0 +1,13 @@
+site_id,site_name,annual_ghi_kwh_m2,irradiance_rank
+east_oweinat,East Oweinat,2344.5,1
+benban,Benban (Aswan),2328.0,2
+toshka,Toshka,2310.9,3
+farafra,Farafra,2251.3,4
+marsa_alam,Marsa Alam,2250.3,5
+kom_ombo,Kom Ombo,2248.5,6
+kharga,Kharga Oasis,2239.9,7
+hurghada,Hurghada,2234.1,8
+zafarana,Zafarana,2213.5,9
+abu_qurqas,Abu Qurqas (Minya),2177.5,10
+beni_suef,Beni Suef,2134.6,11
+siwa,Siwa,2119.6,12
